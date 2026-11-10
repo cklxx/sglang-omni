@@ -2,15 +2,23 @@
 
 This page explains the API server at the level that is most useful for maintenance: where it sits in the system, which files matter, and how requests are mapped into the runtime.
 
-If you only want to launch the server and call it, start with [API Server Quickstart](../get_started/apiserver_quickstart.md).
+If you only want to launch the server and call it, start with [API Server Quickstart](../get_started/quickstart.md).
+
+## Launch commands
+
+Run `sgl-omni serve --help` for CLI options. If your SGLang installation supports serve backend plugins, you can also run `sglang serve MODEL_PATH --model-type omni` with the same options. To launch from a config that already sets `model_path`, use `--config path/to/config.yaml` in place of the model path.
 
 ## Role in the System
 
 The API server is the outer protocol layer on top of the `sglang-omni` pipeline runtime.
 
-At a high level, the request path is:
+At a high level, the built-in server startup path is:
 
-`CLI / Python entrypoint` → `PipelineConfig` → `compile_pipeline()` → `PipelineRunner` → `Coordinator` → `Client` → `FastAPI`
+`CLI / Python entrypoint` → `PipelineConfig` → `Pipeline Startup` → `Coordinator` → `Client` → `FastAPI`
+
+After startup, the request path is:
+
+`HTTP request` → `FastAPI route` → `Client` → `Coordinator` → `Stage pipeline` → `Client aggregation` → `HTTP/SSE response`
 
 That split keeps responsibilities clean:
 
@@ -57,10 +65,10 @@ Use it when you already have a live `Client` and want to embed the HTTP layer yo
 It:
 
 - compiles the pipeline config
-- starts the runner
+- starts the pipeline runtime
 - creates the `Client`
 - creates the FastAPI app
-- mounts profiling routes
+- mounts profiling routes on the single-process path
 - runs Uvicorn
 - stops the runtime on shutdown
 
@@ -75,11 +83,34 @@ The current server exposes these main routes:
 | `GET` | `/health` | Health status from `client.health()` |
 | `GET` | `/v1/models` | Single-model listing for the active pipeline |
 | `POST` | `/v1/chat/completions` | Chat completions, including streaming and optional audio |
-| `POST` | `/v1/audio/speech` | Text-to-speech |
-| `POST` | `/start_profile` | Added by the built-in launcher |
-| `POST` | `/stop_profile` | Added by the built-in launcher |
+| `POST` | `/v1/audio/speech` | Text-to-speech, raw audio response or raw PCM chunks when `stream=true` |
+| `POST` | `/start_profile` | Torch trace + (optional) request-level events. Added by the built-in launcher |
+| `POST` | `/stop_profile` | Stops both torch trace and request-level events |
+| `POST` | `/start_request_profile` | Request-level event recorder only (no torch trace) |
+| `POST` | `/stop_request_profile` | Stops the request-level event recorder |
 
-The profiling routes are only present when the server is started through `launch_server()`.
+The profiling routes are mounted by the single-process `launch_server()` path. The
+current multi-process launcher path does not mount them.
+
+`/start_profile` accepts:
+
+```jsonc
+{
+  "run_id": "demo-run",
+  "trace_path_template": "/tmp/profiles/demo-run/trace",  // torch trace template
+  "event_dir": "/tmp/profiles/demo-run/events",            // request-event JSONL dir (optional)
+  "enable_torch": true                                     // set false to skip torch trace
+}
+```
+
+`/stop_profile` and `/stop_request_profile` both accept an optional
+`run_id`. Omitting it is a wildcard: every stage stops whatever profiler
+session is currently active.
+
+Request-level events are emitted as JSON lines under
+`<event_dir>/events_<stage>_<pid>.jsonl`. Use `python -m sglang_omni.profiler
+<event_dir>` to derive the timeline / stage / hop reports described in
+`docs/developer_reference/profiler.md`.
 
 ## Request Mapping
 
@@ -103,10 +134,12 @@ It also includes `sglang-omni` extensions such as:
 - `images`
 - `audios`
 - `videos`
+- video processing overrides such as `video_fps` and frame/pixel limits
 - `modalities`
 - `audio`
 - `stage_sampling`
 - `stage_params`
+- talker-specific generation overrides
 - `request_id`
 
 ### Conversion into `GenerateRequest`
@@ -117,10 +150,13 @@ It also includes `sglang-omni` extensions such as:
 - builds `SamplingParams`
 - converts chat messages into internal `Message` objects
 - maps per-stage sampling overrides
-- stores media input and audio config in request metadata
+- passes per-stage runtime params through `stage_params`
+- stores media input, audio config, and video processing overrides in request metadata
+- stores talker-specific generation overrides in `extra_params`
 - copies `modalities` into `output_modalities`
 
-From that point on, the runtime works with an internal `GenerateRequest`, not the original OpenAI-style payload.
+The route hands that `GenerateRequest` to `Client`. The client then converts it
+to an `OmniRequest` before submitting it to the coordinator.
 
 ## Response Paths
 
@@ -161,4 +197,21 @@ The speech route reuses the same internal request path rather than introducing a
 - `task="tts"` in metadata
 - TTS-specific parameters stored under `tts_params`
 
-`Client.speech()` then collects audio chunks, encodes them, and returns raw audio bytes to the HTTP layer.
+For non-streaming requests, `Client.speech()` collects audio chunks, encodes
+them, and returns raw audio bytes to the HTTP layer.
+
+For `stream=true`, the route emits `audio/pcm` bytes directly. The HTTP response
+headers are derived from the first audio chunk and subsequent chunks must keep
+the same sample rate. TTS chunk-timing knobs such as
+`initial_codec_chunk_frames` are forwarded as request params only when the
+client provides them, including an explicit `0`, so model schedulers can consume
+them without changing Stage, Coordinator, or Relay. When the field is omitted,
+the speech route leaves it unset and each model applies its own streaming
+default.
+
+## Common errors
+
+- `400 Bad Request`: The server rejected the request parameters. Check the response detail.
+- `422 Unprocessable Entity`: A request field failed schema validation. Check the field named in the response.
+- `500 Internal Server Error`: Check the server logs for the runtime error.
+- `503 Service Unavailable`: The server could not accept the request. Check `/health` and the server logs before retrying.
